@@ -8,3 +8,10 @@ data/
 logs/
 *.pt
 __pycache__/
+
+# ผลจาก api/collect_*.py (ไฟล์ข้อมูลดิบขนาดใหญ่) — ไม่ commit
+additional_data/
+api/results/
+
+# แผนภาพ dataflow ที่ render จาก docs/dataflow/dataflow.html — ไม่ commit
+docs/dataflow/

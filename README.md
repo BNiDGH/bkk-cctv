@@ -30,11 +30,13 @@ bkk-cctv/
 ├─ build_gold.py            # 3) DuckDB → gold/*.parquet + QC
 ├─ fetch_weather.py         # 4) Open-Meteo → join ฝนเข้า gold
 ├─ dashboard.py             # 5) Streamlit + pydeck
+├─ dashboard_layers.py      # 5b) Streamlit หลายชั้น (ฝน/อุณหภูมิ/QC)
 ├─ run_pipeline.py          # รันทั้งหมดต่อกัน + log
 ├─ cctv_info.example.csv    # แม่แบบ metadata กล้อง (ไฟล์จริงไม่ commit)
 ├─ scripts/
 │  ├─ make_sample_counts.py # ข้อมูลตัวอย่างสำหรับ CI/ทดสอบ
-│  └─ test_dashboard.py     # ทดสอบ dashboard ด้วย AppTest
+│  ├─ test_dashboard.py     # ทดสอบ dashboard ด้วย AppTest
+│  └─ test_dashboard_layers.py # ทดสอบ layered dashboard (AppTest)
 ├─ .github/workflows/ci.yml # CI: syntax → gold → dashboard
 ├─ cctv_images/             # (ไม่ commit) รูปจริง 100 กล้อง ~61k รูป (~1.6 GB)
 └─ data/                    # (ไม่ commit) bronze/ silver/ gold/
@@ -182,6 +184,42 @@ streamlit run dashboard.py
 
 หมายเหตุ: ถ้าติดตั้ง `matplotlib` ด้วย heatmap จะมีสีไล่ระดับ (ถ้าไม่มีก็ยังแสดงเป็นตารางตัวเลข)
 
+### Dashboard หลายชั้น — `dashboard_layers.py`
+
+```bash
+streamlit run dashboard_layers.py
+```
+
+แผนที่เดียวซ้อนได้ 11 ชั้น เปิด/ปิดจาก sidebar (ตัวไหนยังไม่มีข้อมูลจะถูกปิดไว้พร้อมคำอธิบาย):
+
+| ชั้น | ข้อมูล | แหล่ง |
+|---|---|---|
+| 🚗 Traffic | ความหนาแน่นรถต่อเฟรม (วงกลม น้ำเงิน→แดง) | `gold/camera_hour.parquet` |
+| 🌧 Rain | ปริมาณฝนเป็น heatmap ถ่วงด้วย มม./ชม. | คอลัมน์อากาศจาก `fetch_weather.py` |
+| 🌡 Temperature | อุณหภูมิเฉลี่ยต่อกล้อง (น้ำเงิน = เย็น, แดง = ร้อน) | คอลัมน์อากาศ |
+| 📊 Rain effect | ฝนตกแล้วรถเปลี่ยนกี่ % (แท่ง 3D แดง = เพิ่ม, เขียว = ลด) | `gold/rain_effect.parquet` |
+| 🧪 QC | วงแหวนกล้องที่ข้อมูลขาด (ส้ม = warn, แดง = critical) | `gold/qc_camera.parquet` |
+| 🌫 PM2.5 | จุดสถานีวัดฝุ่น (เขียว ≤15 · เหลือง 16–37 · ส้ม 38–75 · แดง >75 μg/m³) | `data/silver/api/pm25_station_hour.parquet` |
+| 🗺 Districts | พื้นที่ 50 เขต สีเข้ม = ประชากรมาก | `data/silver/api/districts.geojson` + `api/population.csv` |
+| 🛣 Roads | เส้นถนน OSM ภายใน 100 ม. ของกล้อง | `data/silver/api/roads.parquet` |
+| 📍 POI | จุดสถานที่ OSM ภายใน 500 ม. (สีตามหมวด) | `data/silver/api/poi.parquet` |
+| 🚌 Transport | ป้ายรถเมล์/รถไฟ GTFS (สีตามโหมด) | `data/silver/api/transit_stops.parquet` |
+| 📣 Traffy | จุดแจ้งปัญหา (เขียว = เสร็จสิ้น · เหลือง = กำลังทำ · แดง = ยังไม่เริ่ม) | `data/silver/api/traffy_points.parquet` |
+
+- KPI 4 ตัว: รถทั้งหมด · กล้องที่มีข้อมูล · ชั่วโมงที่บันทึก · ชั่วโมงที่ฝนตก (+ ส่วนต่างฝน–แห้ง)
+- กราฟเทียบ **รถ vs ฝน** รายชั่วโมง (แท่ง + เส้น คนละแกน), **อุณหภูมิ/ความชื้น**, **PM2.5 รายชั่วโมง** (เส้นประ = 15/37 μg/m³), **Traffy: จำนวนแยกตามประเภท/สถานะ** (แท่งคู่ + ตารางประเภท), และตารางผลของฝน Top 10
+- ถ้ายังไม่ได้ join อากาศ (`python fetch_weather.py`) แอปยังเปิดได้ — ชั้น Weather/Rain effect จะถูกปิดไว้
+- ชั้นจาก `api/` อ่านจาก **silver**: `data/silver/api/*` (สร้างด้วย `python api/build_silver_api.py`) — ถ้ายังไม่มีจะ fallback ไปไฟล์ raw ของ collector
+- คำสั่ง collector ทั้งหมดอยู่ในหัวข้อ **เก็บข้อมูลเสริม (API collectors)** ด้านล่าง
+- PM2.5: พิกัดสถานีอ่านจากคอลัมน์ `latitude/longitude` (หรือ `lat/lon` หรือ JSON ใน `coordinates`) — ถ้าไม่มีพิกัดจะซ่อนจุดและแสดงเฉพาะกราฟ · เปลี่ยนไฟล์ด้วย env `PM25_CSV=/path/to/file.csv`
+- Traffy: เปลี่ยนไฟล์ด้วย env `TRAFFY_CSV=/path/to/file.csv` · กราฟสรุปจำนวนตามช่วงวันที่ที่เลือก — API ปัจจุบัน (`share/teamchadchart/search`) ไม่คืน `type` แล้ว กราฟจึงสรุปตาม `state` แทน (ถ้ามี type จะกลับไปสรุปตามประเภท)
+- 🗺 Districts: ชื่อเขตจาก ArcGIS เป็นอังกฤษ → แปลงเป็นไทยอัตโนมัติเพื่อจับคู่ `api/population.csv` (ครบ 50/50 เขต)
+- ชั้นไหนยังไม่มีไฟล์จะถูกปิดใน sidebar พร้อมบอกคำสั่งที่ต้องรัน
+- `api/camera_coordinates.csv` ใช้เติมพิกัดกล้องที่ขาดใน gold (ไม่ทับค่าที่มีอยู่)
+- ถ้า gold ยังไม่ได้ join อากาศ แต่มี `additional_data/weather.csv` แอปจะใช้ไฟล์นั้นแทน (ไม่เขียนทับ gold)
+- ตารางท้ายหน้า “ข้อมูลจาก api/ ที่โหลดได้” บอกไฟล์/จำนวนแถว/สถานะของทุกชุดข้อมูล
+- ทดสอบ headless: `python scripts/test_dashboard_layers.py`
+
 ## ขั้นที่ 6 — ข้อมูลอากาศ/ฝน (Open-Meteo)
 
 ```bash
@@ -204,6 +242,42 @@ python fetch_weather.py --no-join  # ดึงเก็บ Parquet อย่า�
 - ฟรี ไม่ต้องใช้ key แต่ archive **ต้องเป็นอดีต ~5 วันขึ้นไป** (ข้อมูลล่าสุดยังไม่เข้า)
 - 1 request/กล้อง → 100 กล้อง = 100 calls (โควตาฟรี 10,000/วัน)
 - ถ้ารัน `build_gold.py` ใหม่ gold จะถูกเขียนทับ → รัน `fetch_weather.py` ซ้ำเพื่อ join กลับ (cache ทำให้เร็ว)
+
+## เก็บข้อมูลเสริม (API collectors)
+
+รันเองทีละตัวได้เลย — ผลลัพธ์ลง `api/results/` และ `additional_data/` ที่ dashboard_layers.py อ่านต่อทันที
+(ทุกตัวแคช raw ไว้ในโฟลเดอร์ของตัวเอง รันซ้ำไม่ยิง API ซ้ำ และมี `status_*.csv` บอกหน้าที่ว่าง/ล้มเหลว)
+
+```bash
+pip install requests pandas        # ครั้งแรกครั้งเดียว
+
+python fetch_weather.py            # อากาศย้อนหลัง -> join เข้า gold/camera_hour.parquet
+python api/collect_pm25.py         # PM2.5 Air4Thai/OpenAQ
+python api/collect_traffy.py       # จุดแจ้งปัญหา Traffy Fondue
+python api/collect_additional_data.py --cameras api/camera_coordinates.csv --out additional_data --only district
+python api/collect_additional_data.py --cameras api/camera_coordinates.csv --out additional_data --only osm
+python api/collect_public_transport.py
+
+python api/build_silver_api.py     # แปลงทุกไฟล์ข้างบน -> data/silver/api/*.parquet
+```
+
+| คำสั่ง | ไฟล์ผลลัพธ์ | ชั้นใน dashboard |
+|---|---|---|
+| `fetch_weather.py` | (join เข้า `gold/camera_hour.parquet`) | 🌧 Rain · 🌡 Temperature · 📊 Rain effect |
+| `api/collect_pm25.py` | `api/results/pm25_station_measurements.csv` | 🌫 PM2.5 |
+| `api/collect_traffy.py` | `api/results/traffy_points.csv` | 📣 Traffy |
+| `--only district` | `additional_data/districts.geojson` (+`districts.csv`) | 🗺 Districts (คู่กับ `api/population.csv`) |
+| `--only osm` | `additional_data/road_info.csv`, `additional_data/poi.csv` | 🛣 Roads · 📍 POI |
+| `api/collect_public_transport.py` | `api/results/public_transport_stops.csv` | 🚌 Transport |
+| `api/build_silver_api.py` | `data/silver/api/*` (pm25 / traffy / roads / poi / transit / districts) | ทุกชั้นจาก `api/` |
+
+- **อากาศ** (`fetch_weather.py`): ไม่ระบุ `--start/--end` = ใช้ช่วงวันที่จาก gold · cache `data/bronze/weather_cache/`
+- **PM2.5** (`api/collect_pm25.py`): ช่วง 25–31 ส.ค. 2026 ตามค่าคงที่ในสคริปต์ · ไฟล์จริง ~16,800 แถว (100 กล้อง × 168 ชม.)
+- **Traffy** (`api/collect_traffy.py`): `--start/--end` (ค่าเริ่มต้น 25–31 ส.ค. 2026) · `--type flood` กรองประเภท · `--pages` จำนวนหน้าสูงสุด · แต่ละหน้า ~1,000 จุด
+- **OSM/district** (`api/collect_additional_data.py`): `--only weather` / `--only osm` / `--only district` / `--only all`
+- **GTFS** (`api/collect_public_transport.py`): ดาวน์โหลด Namtang GTFS (~40 MB จาก mobility database) · `--gtfs path.zip` ถ้ามีไฟล์อยู่แล้ว — สคริปต์พิมพ์ vintage/sha1 และเตือนถ้าไม่ใช่ชุด 26 ส.ค. 2026 (ชุดปัจจุบันอาจเป็น snapshot ใหม่กว่า ใช้เป็นบริบทเชิงพื้นที่เท่านั้น)
+- **silver** (`api/build_silver_api.py`): collector เก็บ raw ไว้ใน `api/results/` + `additional_data/` (ไม่ลบ) แล้วแปลงเป็น Parquet ใน `data/silver/api/` — รันซ้ำได้ตลอด ไฟล์ที่ไม่มีต้นทางจะถูกข้าม · `run_pipeline.py` รัน stage นี้ให้อัตโนมัติ (`--skip api` เพื่อข้าม)
+- ไฟล์ไหนยังไม่มี dashboard จะปิดชั้นนั้นไว้พร้อมบอกคำสั่งที่ต้องรัน (ไม่พัง) — ดูตาราง “ข้อมูลจาก api/ ที่โหลดได้” ท้ายหน้า
 
 ## รันทั้ง pipeline ทีเดียว
 
