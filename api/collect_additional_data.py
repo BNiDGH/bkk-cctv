@@ -3,7 +3,7 @@
 No fabricated values. Empty fields are missing API tags/values.
 All outputs are CSV except cached raw JSON and district boundaries.
 """
-import csv, json, time, argparse
+import csv, json, math, time, argparse
 from pathlib import Path
 from datetime import datetime, timezone
 import requests
@@ -44,11 +44,38 @@ def fetch(path, url, params, validator, method="GET"):
             if attempt==2: raise
             time.sleep(5*(attempt+1))
 
+# mirror สาธารณะอื่นตอบหน้า HTML (rate limit) — ใช้ official เป็นหลักแล้ว retry ด้วย backoff
+MIRRORS=["https://overpass-api.de/api/interpreter"]
+def overpass(query,path):
+    """ยิง Overpass ทีเดียวหลายกล้อง (ลดจำนวน request) + retry เมื่อ 429/502"""
+    if path.exists():
+        d=json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(d,dict) and isinstance(d.get("elements"),list) and not d.get("remark"): return d
+    error=""
+    for attempt in range(3):
+        for url in MIRRORS:
+            try:
+                r=requests.post(url,data={"data":query},timeout=300,
+                                headers={"User-Agent":"DSDE-CCTV-academic-data-collection/1.0"})
+                if r.status_code in (429,502,503,504):
+                    error=f"{url} HTTP {r.status_code}"; time.sleep(15*(attempt+1)); continue
+                r.raise_for_status(); d=r.json()
+                if not isinstance(d,dict) or not isinstance(d.get("elements"),list) or d.get("remark"):
+                    error=f"{url} ไม่ได้คืน JSON ของ Overpass"; continue
+                path.write_text(json.dumps(d,ensure_ascii=False),encoding="utf-8")
+                return d
+            except (requests.RequestException,ValueError) as e:
+                error=f"{url}: {e}"; time.sleep(15*(attempt+1))
+    raise RuntimeError(error or "Overpass ล้มเหลว")
+
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("--cameras",default="camera_coordinates.csv")
+    # default อยู่ข้างสคริปต์ (ไม่ขึ้นกับ cwd) — รันจาก root หรือ api/ ก็ได้
+    p.add_argument("--cameras",default=str(Path(__file__).resolve().parent/"camera_coordinates.csv"))
     p.add_argument("--out",default="additional_data")
     p.add_argument("--only",choices=["all","weather","osm","district"],default="all")
+    p.add_argument("--batch-size",type=int,default=5,
+                   help="จำนวนกล้องต่อ 1 Overpass query (ยิ่งมาก ยิ่งเลี่ยง 502 ได้ดี)")
     args=p.parse_args()
     out=Path(args.out); out.mkdir(parents=True,exist_ok=True)
     cache=out/"raw"; cache.mkdir(exist_ok=True)
@@ -84,56 +111,87 @@ def main():
             print(f"Weather {i}/{len(cams)}: {status[-1]['status']}",flush=True)
             time.sleep(0.5)
     if args.only in ("all","osm"):
-        for i,c in enumerate(cams,1):
-            cid,lat,lon=c["camera_id"],float(c["latitude"]),float(c["longitude"])
-            # Road candidates within 100 m, POI features within 500 m.
-            # Historical snapshot at end of study period, not present-day features.
-            q=f'''[out:json][timeout:90][date:"{OSM_DATE}"];
-(
-way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"](around:100,{lat},{lon});
-nwr["amenity"~"^(school|college|university|hospital|marketplace)$"](around:500,{lat},{lon});
-nwr["shop"~"^(mall|supermarket|department_store)$"](around:500,{lat},{lon});
-nwr["railway"~"^(station|halt)$"](around:500,{lat},{lon});
-nwr["public_transport"="station"](around:500,{lat},{lon});
-node["highway"="traffic_signals"](around:500,{lat},{lon});
-);
-out geom;
-'''
+        # รวมหลายกล้องใน query เดียว: Overpass ยอมรับ union ของ around ได้
+        # และลด request จาก 100 เหลือ ~20 (ตัวที่ทำให้เจอ 502 จาก rate limit)
+        def gap_m(a,b,c,d):
+            p=math.pi/180
+            h=math.sin((c-a)*p/2)**2+math.cos(a*p)*math.cos(c*p)*math.sin((d-b)*p/2)**2
+            return 12742000*math.asin(min(1.0,math.sqrt(h)))
+        def points_of(el):
+            if el["type"]=="node": return [(el.get("lat"),el.get("lon"))]
+            if el["type"]=="way": return [(g["lat"],g["lon"]) for g in el.get("geometry") or []]
+            pts=[]
+            for m in el.get("members") or []:
+                if m.get("lat") is not None: pts.append((m["lat"],m["lon"]))
+                pts.extend((g["lat"],g["lon"]) for g in m.get("geometry") or [])
+            return pts
+        def nearest(points,around):
+            best=None
+            for cid,lat,lon in around:
+                d=min((gap_m(float(lat),float(lon),a,b) for a,b in points),default=float("inf"))
+                if best is None or d<best[1]: best=(cid,d)
+            return best
+        def query(part):
+            q=[f'[out:json][timeout:180][date:"{OSM_DATE}"];','(']
+            for c in part:
+                q.append(f'way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"](around:100,{c["latitude"]},{c["longitude"]});')
+                for key,vals in (("amenity","school|college|university|hospital|marketplace"),
+                                 ("shop","mall|supermarket|department_store"),
+                                 ("railway","station|halt"),("public_transport","station")):
+                    q.append(f'nwr["{key}"~"^({vals})$"](around:500,{c["latitude"]},{c["longitude"]});')
+                q.append(f'node["highway"="traffic_signals"](around:500,{c["latitude"]},{c["longitude"]});')
+            q+=[');','out geom;']
+            return "\n".join(q)
+        chunk=max(1,args.batch_size); batches=(len(cams)+chunk-1)//chunk
+        for b in range(0,len(cams),chunk):
+            part=cams[b:b+chunk]; ids=[c["camera_id"] for c in part]
+            around=[(c["camera_id"],c["latitude"],c["longitude"]) for c in part]
+            path=cache/f"osm_batch_{ids[0]}_{ids[-1]}_{len(part)}.json"
+            hit=path.exists()
+            print(f"OSM {b//chunk+1}/{batches}: {ids[0]}–{ids[-1]} "
+                  f"({'cache' if hit else 'query'})...",flush=True)
             try:
-                d=fetch(cache/f"osm_{cid}_20260831.json",OSM,{"data":q},
-                        lambda x:isinstance(x,dict) and isinstance(x.get("elements"),list) and not x.get("remark"),"POST")
-                rr,pp=[],[]
-                for el in d["elements"]:
-                    tags=el.get("tags",{})
-                    if el["type"]=="way" and tags.get("highway") not in (None,"traffic_signals"):
-                        rr.append(dict(camera_id=cid,osm_id=el["id"],road_name=tags.get("name"),
-                                       road_name_en=tags.get("name:en"),highway=tags.get("highway"),
-                                       lanes=tags.get("lanes"),lanes_forward=tags.get("lanes:forward"),
-                                       lanes_backward=tags.get("lanes:backward"),oneway=tags.get("oneway"),
-                                       maxspeed=tags.get("maxspeed"),geometry_json=json.dumps(el.get("geometry")),
-                                       tags_json=json.dumps(tags,ensure_ascii=False),snapshot_utc=OSM_DATE,source_url=OSM))
-                    cats=[]
-                    for key,allowed in [("amenity",{"school","college","university","hospital","marketplace"}),
-                                        ("shop",{"mall","supermarket","department_store"}),
-                                        ("railway",{"station","halt"}),
-                                        ("public_transport",{"station"}),("highway",{"traffic_signals"})]:
-                        if tags.get(key) in allowed: cats.append(key+"="+tags[key])
-                    if cats:
-                        # Node locations are exact. Non-node geometry is retained in raw JSON;
-                        # leave lat/lon null rather than invent a centroid.
-                        pp.append(dict(camera_id=cid,osm_type=el["type"],osm_id=el["id"],
-                                       poi_category=";".join(cats),name=tags.get("name"),
-                                       name_en=tags.get("name:en"),latitude=el.get("lat"),
-                                       longitude=el.get("lon"),tags_json=json.dumps(tags,ensure_ascii=False),
-                                       snapshot_utc=OSM_DATE,source_url=OSM))
-                roads.extend(rr);pois.extend(pp)
-                mark(cid,"road_info","ok",len(rr)); mark(cid,"poi","ok",len(pp))
+                d=overpass(query(part),path)
             except Exception as e:
-                mark(cid,"road_info","failed",error=str(e));mark(cid,"poi","failed",error=str(e))
+                for cid in ids: mark(cid,"road_info","failed",error=str(e)); mark(cid,"poi","failed",error=str(e))
+                print(f"OSM {b//chunk+1}/{batches} ({ids[0]}–{ids[-1]}): failed — {e}",flush=True)
+                time.sleep(5); continue
+            rr={cid:[] for cid in ids}; pp={cid:[] for cid in ids}
+            for el in d["elements"]:
+                pts=[p for p in points_of(el) if p[0] is not None and p[1] is not None]
+                hit=nearest(pts,around) if pts else None
+                if hit is None: continue
+                cid,gap=hit; tags=el.get("tags",{})
+                # มอบฟีเจอร์ให้กล้องที่ใกล้ที่สุด (กันซ้ำเมื่อกล้องอยู่ใกล้กัน)
+                if el["type"]=="way" and tags.get("highway") not in (None,"traffic_signals") and gap<=120:
+                    rr[cid].append(dict(camera_id=cid,osm_id=el["id"],road_name=tags.get("name"),
+                                        road_name_en=tags.get("name:en"),highway=tags.get("highway"),
+                                        lanes=tags.get("lanes"),lanes_forward=tags.get("lanes:forward"),
+                                        lanes_backward=tags.get("lanes:backward"),oneway=tags.get("oneway"),
+                                        maxspeed=tags.get("maxspeed"),geometry_json=json.dumps(el.get("geometry")),
+                                        tags_json=json.dumps(tags,ensure_ascii=False),snapshot_utc=OSM_DATE,source_url=OSM))
+                    continue
+                cats=[key+"="+tags[key] for key,allowed in
+                      (("amenity",{"school","college","university","hospital","marketplace"}),
+                       ("shop",{"mall","supermarket","department_store"}),
+                       ("railway",{"station","halt"}),("public_transport",{"station"}),
+                       ("highway",{"traffic_signals"})) if tags.get(key) in allowed]
+                if cats and gap<=600:
+                    # Node locations are exact. Non-node geometry is retained in raw JSON;
+                    # leave lat/lon null rather than invent a centroid.
+                    pp[cid].append(dict(camera_id=cid,osm_type=el["type"],osm_id=el["id"],
+                                        poi_category=";".join(cats),name=tags.get("name"),
+                                        name_en=tags.get("name:en"),latitude=el.get("lat"),
+                                        longitude=el.get("lon"),tags_json=json.dumps(tags,ensure_ascii=False),
+                                        snapshot_utc=OSM_DATE,source_url=OSM))
+            for cid in ids:
+                roads.extend(rr[cid]); pois.extend(pp[cid])
+                mark(cid,"road_info","ok",len(rr[cid])); mark(cid,"poi","ok",len(pp[cid]))
             csvwrite(out/"road_info.csv",ROAD_FIELDS,roads)
             csvwrite(out/"poi.csv",POI_FIELDS,pois)
-            print(f"OSM {i}/{len(cams)}: {status[-1]['status']}",flush=True)
-            time.sleep(2)
+            print(f"OSM {b//chunk+1}/{batches}: {ids[0]}–{ids[-1]} → "
+                  f"{sum(len(v) for v in rr.values())} ถนน · {sum(len(v) for v in pp.values())} POI",flush=True)
+            time.sleep(3)
     if args.only in ("all","district"):
         try:
             d=fetch(cache/"district_boundaries.json",BOUNDARY,

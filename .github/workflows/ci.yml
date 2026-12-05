@@ -28,8 +28,10 @@ jobs:
         run: |
           python -m py_compile \
             build_manifest.py detect_vehicles.py build_gold.py \
-            fetch_weather.py dashboard.py run_pipeline.py \
-            scripts/make_sample_counts.py scripts/test_dashboard.py
+            fetch_weather.py dashboard.py dashboard_layers.py run_pipeline.py \
+            api/collect_traffy.py api/build_silver_api.py \
+            scripts/make_sample_counts.py scripts/test_dashboard.py \
+            scripts/test_dashboard_layers.py scripts/test_build_silver_api.py
           echo "syntax OK"
 
       - name: สร้างข้อมูลตัวอย่าง
@@ -42,8 +44,14 @@ jobs:
             --out data/gold \
             --locations cctv_info.example.csv
 
+      - name: ทดสอบตัวแปลง api/ -> data/silver/api (จำนวนแถว/คอลัมน์)
+        run: python scripts/test_build_silver_api.py
+
       - name: ทดสอบ dashboard (Streamlit AppTest)
         run: python scripts/test_dashboard.py
+
+      - name: ทดสอบ layered dashboard (Streamlit AppTest)
+        run: python scripts/test_dashboard_layers.py
 
       - name: ตรวจผลลัพธ์ที่ต้องได้
         run: |

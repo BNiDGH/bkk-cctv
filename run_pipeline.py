@@ -28,7 +28,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 BASE = Path(__file__).resolve().parent
-STAGES = ["manifest", "detect", "gold", "weather", "qc"]
+STAGES = ["manifest", "detect", "gold", "weather", "api", "qc"]
 
 PATHS = {
     "manifest": BASE / "data/bronze/manifest.parquet",
@@ -237,7 +237,21 @@ def main() -> None:
                     sys.exit(1)
                 log("\n[!] weather ล้มเหลว — ข้ามไปทำ QC ต่อ (gold ยังใช้ได้ แค่ไม่มีข้อมูลฝน)")
 
-    # ------------------------------------------------------------ 5. สรุป + QC
+    # ------------------------------------------------------------ 5. api -> silver
+    if "api" in skip:
+        mark("api", "skipped")
+    else:
+        cmd = [py, "api/build_silver_api.py"]
+        if args.dry_run:
+            log("\n[dry-run] " + " ".join(cmd))
+            mark("api", "dry-run")
+        else:
+            ok, dur = run_stage("api", cmd, log)
+            mark("api", "ok" if ok else "failed", dur)
+            if not ok:
+                log("\n[!] แปลง API -> silver ล้มเหลว — ข้ามไปสรุป (gold/weather ยังใช้ได้)")
+
+    # ------------------------------------------------------------ 6. สรุป + QC
     log("")
     log("=" * 72)
     log("สรุปผล")
