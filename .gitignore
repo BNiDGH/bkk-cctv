@@ -5,6 +5,7 @@ cctv_info.csv
 cctv_images/
 
 data/
+output/
 logs/
 *.pt
 __pycache__/
